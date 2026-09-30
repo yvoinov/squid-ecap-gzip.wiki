@@ -29,12 +29,19 @@ Service
 
 Xaction
   |
-  +-- inputQueue
-  +-- outputQueue
-  +-- z_stream
+  +-- CompressionContext
+  |     +-- inputQueue
+  |     +-- outputQueue
+  |     +-- z_stream
+  |     +-- compression state
+  |
+  +-- SchedulerContext
+  |     +-- workScheduled
+  |     +-- readyScheduled
+  |     +-- stopped
+  |
   +-- transaction state
-  +-- workScheduled
-  +-- readyScheduled
+  +-- atEnd
 ```
 
 Service is non-owning from Xaction's point of view. Xaction keeps a raw
@@ -99,8 +106,8 @@ then calls processOne() without holding WorkMutex. The work scheduling token
 remains set while processOne() is running.
 
 After processOne() returns, the worker acquires WorkMutex and then the
-Xaction's queueMutex. While both locks are held, it checks whether more input
-or finalization work is pending. If work remains, the transaction is appended
+CompressionContext::queueMutex. While both locks are held, it checks whether more
+input or finalization work is pending. If work remains, the transaction is appended
 to WorkQueue and the existing work scheduling token remains set. If no work
 remains, the worker clears workScheduled and releases the scheduling slot.
 
@@ -158,7 +165,7 @@ host->vbContent()
   |
   | copy
   v
-Xaction::inputQueue
+Xaction::compression.inputQueue
   |
   | enqueue()
   v
@@ -173,7 +180,7 @@ processOne()
 zlib
   |
   v
-Xaction::outputQueue
+Xaction::compression.outputQueue
   |
   | signalReady()
   v
@@ -337,9 +344,12 @@ Stopping
 Each Xaction has:
 
 ```
-queueMutex
-    protects inputQueue, outputQueue and transaction state shared
+CompressionContext::queueMutex
+    protects inputQueue, outputQueue and compression state shared
     between host and worker execution paths.
+
+SchedulerContext
+    contains transaction scheduling and stopped state.
 ```
 
 The work scheduling token is protected by WorkMutex rather than being atomic.
@@ -355,11 +365,11 @@ There is no nested locking between WorkMutex and ReadyMutex.
 The worker requeue path uses a fixed lock order:
 
 ```
-WorkMutex -> Xaction::queueMutex
+WorkMutex -> CompressionContext::queueMutex
 ```
 
 After processOne() returns, the worker acquires WorkMutex and then the
-Xaction's queueMutex. While both locks are held, it checks whether the
+CompressionContext::queueMutex. While both locks are held, it checks whether the
 transaction still has pending input or finalization work and whether it may
 be requeued. If work remains, the transaction is appended to WorkQueue and
 workScheduled remains set. Otherwise workScheduled is cleared.
@@ -369,8 +379,8 @@ turn and the host thread submitting new input. A producer cannot append new
 input and observe a cleared scheduling token between the worker's pending-work
 check and its requeue decision.
 
-No code path acquires queueMutex and then WorkMutex, so the worker requeue
-path does not introduce a lock-order cycle.
+No code path acquires CompressionContext::queueMutex and then WorkMutex, so the worker
+requeue path does not introduce a lock-order cycle.
 
 ActiveWork is modified while holding WorkMutex and counts transactions
 currently removed from WorkQueue and being processed by workers.
@@ -406,18 +416,23 @@ sendingAb describes adapted-body production.
 Additional flags track:
 
 ```
-finalPending
-compressionFinished
-finalSent
-processingFailed
-stopped
-gzipMode
-zstreamInitialized
-atEnd
+CompressionContext
+    finalPending
+    compressionFinished
+    processingFailed
+    zstreamInitialized
+
+SchedulerContext
+    stopped
+    workScheduled
+    readyScheduled
+
+Xaction
+    atEnd
 ```
 
-The state transitions are protected by queueMutex where they are shared
-between the host and worker execution paths.
+The state transitions are protected by CompressionContext::queueMutex where they are
+shared between the host and worker execution paths.
 
 ## Service configuration
 
